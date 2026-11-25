@@ -20,7 +20,7 @@ Raises Undefined for programs whose result the language does not define
 (none at present), and Timeout past a step budget.
 """
 
-from tast import (INT_MIN, INT_MAX, StructT, ArrT, SliceT, ListT, Lit, BLit,
+from tast import (INT_MIN, INT_MAX, Lambda, FnRef, CallV, StructT, ArrT, SliceT, ListT, Lit, BLit,
                   Var, Un, Bin, Call, Give, Field, Index, ArrLit, Default,
                   ListNew, Length, CopyE, Pop, Decl, Assign, Comp, IncDec,
                   Print, If, While, ForRange, ForEach, MethodCall, Push, Break,
@@ -357,6 +357,14 @@ class _Machine:
         if isinstance(e, Call):
             args = [self.ev(a, env) for a in e.args]  # left to right
             return self.call(self.funcs[e.fn], args)
+        if isinstance(e, Lambda):
+            return e  # a function value: its parameters and body
+        if isinstance(e, FnRef):
+            return self.funcs[e.fn]
+        if isinstance(e, CallV):
+            f = self.ev(e.f, env)  # a local: no side effect, no trap
+            args = [self.ev(a, env) for a in e.args]
+            return self.call(f, args)
         if isinstance(e, Give):
             return self.ev(e.a, env) if self.ev(e.c, env) else self.ev(e.b, env)
         if isinstance(e, ArrLit):

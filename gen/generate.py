@@ -23,6 +23,8 @@ Subset:
     `char` with the `to` conversions between them and int; Stack, Queue,
     Set and Map locals (shared, copied, emptied, missed); user generics
     (`fn<T>` helpers and a generic struct with methods, at several types);
+    lambdas `fn(q1: int): int { return e; }` and helpers named as values,
+    held in `fn(int, ...): int` locals and called through them;
   * reference graphs: node structs with `&?Self` fields built with heap()
     (lists, trees, rings), `&S`/`&?S` locals, parameters, struct fields and
     List elements, null checks in every form the compiler narrows, bounded
@@ -56,7 +58,7 @@ from tast import (INT_MIN, INT_MAX, StructT, ArrT, SliceT, ListT, is_scalar,  # 
                   EnumOf, EnumTo, EnumCount, Compare, DLit, CLit, Conv, CollT,
                   CollNew, CMeth, CIndex, TryGet, CStmt, GCall, GGet, GPut,
                   RefT, Null, Heap, AddrOf, RefCast, IsNull, has_nonnull_ref,
-                  ErrArm, ErrCompare, KpKey)
+                  ErrArm, ErrCompare, KpKey, FnT, Lambda, FnRef, CallV)
 import evaluate as ev  # noqa: E402
 
 BOUNDARY = [INT_MAX, INT_MIN, INT_MAX - 1, INT_MIN + 1, 2147483647, -2147483648,
@@ -77,6 +79,9 @@ BOUNDARY = [INT_MAX, INT_MIN, INT_MAX - 1, INT_MIN + 1, 2147483647, -2147483648,
 # is a reference or a List (E060). It may be read, passed and copied to a
 # `mut` variable, which may then write (SEMANTICS.md, Error payloads).
 MUT, IMMUT, PARAM, SELF, VIEW, SLICE_PARAM, LOOP, NARROWED, BORROW, BIND = range(10)
+# FNVAL: an `immut` local of a function type. Only fn_vars() sees it, so no
+# other part of the generator meets a type it does not know.
+FNVAL = 10
 WRITABLE = (MUT, SELF, VIEW, SLICE_PARAM)
 
 
@@ -121,7 +126,12 @@ class Scope:
                     continue
                 if e.name in hidden and e.kind != NARROWED:
                     continue
+                if e.kind == FNVAL:
+                    continue
                 yield e
+
+    def fn_vars(self):
+        return [e for fr in self.frames for e in fr if e.kind == FNVAL]
 
     def vars(self, ty=None, assignable=False):
         """(name, ty) of scalar-or-any variables; assignable means whole-var MUT."""
@@ -246,6 +256,15 @@ def check_foldable(e):
         return
     if isinstance(e, GGet):
         return
+    if isinstance(e, Lambda):
+        check_foldable(e.body[0].e)
+        return
+    if isinstance(e, FnRef):
+        return
+    if isinstance(e, CallV):
+        for a in e.args:
+            check_foldable(a)
+        return
     if isinstance(e, CIndex):
         check_foldable(e.idx)
         return
@@ -322,6 +341,11 @@ class Gen:
         # heap(), walked under null checks, tied into cycles, held in structs
         # and Lists (SEMANTICS.md, References).
         self.use_refs = r.random() < 0.4
+        # Lambdas and function values (turflang 2.4.0, #367). Every choice
+        # about them comes from a stream of their own, so a program that has
+        # none is the same program it was before they existed.
+        self.rng_fn = random.Random(seed ^ 0xF17)
+        self.use_lambdas = self.rng_fn.random() < 0.3
         self.nodes = []        # node StructTs (also in self.structs)
         self.builders = []     # `fn nbK(v: int, a0: &?N, ...): &N` Funcs
         self.gfuncs = []
@@ -1487,6 +1511,10 @@ class Gen:
         r = self.rng
         if depth <= 0:
             return self.int_leaf()
+        if self.use_lambdas and self.rng_fn.random() < 0.08:
+            got = self.fn_call(depth)
+            if got is not None:
+                return got
         if self.use_strings and self.chance(0.08):
             return self.string_int(depth)
         if self.enums and self.chance(0.06):
@@ -1762,6 +1790,8 @@ class Gen:
         self.spend()
         if self.cost > self.cost_cap * 2:
             return [self.mix()]
+        if self.use_lambdas and not self.in_defer and self.rng_fn.random() < 0.05:
+            return [self.fn_decl()]
         if self.has_aggs() and self.chance(0.35):
             got = self.agg_stmt(depth)
             if got:
@@ -1814,6 +1844,57 @@ class Gen:
             if self.in_func and not self.in_method:
                 return [If([[self.bool_expr(2), [self.return_stmt()], 0]], None)]
         return [self.mix()]
+
+    # ------------------------------------------------------- function values
+    def fn_value_ok(self, f, n):
+        """A helper that can be the value of an `fn(int, ...): int` with n
+        parameters: plain int parameters and an int result."""
+        return (not f.generic and not f.fallible and not f.rec and f.ret is None
+                and len(f.params) == n and all(t == "int" for _, t in f.params))
+
+    def fn_decl(self):
+        """`immut fvN: fn(int, ...): int = <a lambda, or a helper's name>;`"""
+        n = self.rng_fn.choice([1, 2, 2, 3])
+        helpers = [f for f in self.funcs if self.fn_value_ok(f, n)]
+        if helpers and self.rng_fn.random() < 0.35:
+            f = self.rng_fn.choice(helpers)
+            init, cost = FnRef(f.name, FnT(n)), f.cost + 1
+        else:
+            init, cost = self.lambda_expr(n)
+        ty = FnT(n, cost)
+        name = self.new_name("fv")
+        self.scope.declare(name, ty, FNVAL)
+        return Decl(name, ty, init, False)
+
+    def lambda_expr(self, n):
+        """A lambda of n int parameters whose body returns an int expression
+        over them alone (and helper calls): a local of the function around it
+        is E040. Its cost is what one call of it spends."""
+        params = [(self.new_name("q"), "int") for _ in range(n)]
+        saved = (self.scope, self.cost, self.mult, self.in_loop, self.cur_fn)
+        self.scope = Scope()
+        for p, t in params:
+            self.scope.declare(p, t, PARAM)
+        self.cost, self.mult, self.in_loop, self.cur_fn = 0, 1, 0, None
+        try:
+            e = self.int_expr(3)
+            cost = self.cost + 1
+        finally:
+            self.scope, self.cost, self.mult, self.in_loop, self.cur_fn = saved
+        return Lambda(params, e), cost
+
+    def fn_call(self, depth):
+        """`fvN(args)` through a function-typed local, or None."""
+        fs = self.scope.fn_vars()
+        if not fs:
+            return None
+        ent = self.rng_fn.choice(fs)
+        spent = self.mult * (ent.ty.cost + 1)
+        if self.cost + spent > self.cost_cap:
+            return None
+        self.cost += spent
+        return CallV(Var(ent.name, ent.ty), [self.gen_int(max(depth - 2, 0))
+                                             for _ in range(ent.ty.n)])
 
     def return_stmt(self):
         """An early return from a helper: in a `!int` one, half the time an

@@ -61,7 +61,8 @@ from tast import (Lit, BLit, SLit, DLit, Conv, EnumLit, EnumT, Bin, Un, Give,  #
 STMTS = (tast.Decl, tast.Assign, tast.Comp, tast.IncDec, tast.Print, If, While,
          ForRange, ForEach, tast.MethodCall, tast.Push, Defer, Compare, ErrCompare,
          RecoverRun, tast.GPut, tast.CStmt, tast.Break, tast.Continue, Return)
-TYPES = (tast.StructT, tast.ArrT, tast.SliceT, tast.ListT, tast.CollT, tast.RefT, EnumT)
+TYPES = (tast.StructT, tast.ArrT, tast.SliceT, tast.ListT, tast.CollT, tast.RefT, EnumT,
+         tast.FnT)
 # Expression slots that must stay places (or a receiver): never replaced.
 PLACE_KEYS = {"place", "base", "recv"}
 
@@ -354,6 +355,7 @@ def valid(prog):
             if not is_method and not (f.body and isinstance(f.body[-1], Return)):
                 return False  # missing return
             check_block(f.body, declared, set(), 0)
+        check_fn_values(prog)
         return True
     except Exception:  # Invalid, or a candidate too broken to check at all
         return False
@@ -361,6 +363,21 @@ def valid(prog):
 
 class Invalid(Exception):
     pass
+
+
+def check_fn_values(prog):
+    """A helper named as a value still has the parameters its `fn(...)`
+    type says (drop_param() does not see that use; the evaluator would
+    zip the arguments short and never notice), and a lambda still returns."""
+    funcs = {f.name: f for f in prog.funcs}
+    _, exprs = collect(prog)
+    for _, e, _ in exprs:
+        if isinstance(e, tast.FnRef):
+            f = funcs.get(e.fn)
+            if f is None or len(f.params) != e.ty.n:
+                raise Invalid()
+        if isinstance(e, tast.Lambda) and not (len(e.body) == 1 and isinstance(e.body[0], Return)):
+            raise Invalid()
 
 
 def narrowed_var(cond, neg):

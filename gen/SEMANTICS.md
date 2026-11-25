@@ -12,7 +12,7 @@ are silent; a disagreement is a finding, not a rule.
 | Rule | Source |
 |---|---|
 | `int` is 64-bit signed. `bool` is a distinct type; `&&`, `\|\|`, `!` yield `bool`. | doc `docs/reference/variables_and_types.md`; `FREEZE.md` 6.2 |
-| Generated types: `int`, `bool`, `string`, `double`, `int32`, `char`, enums (locals, struct fields, array elements; `int`, `string` and structs also as List elements), structs, sized arrays `T[N]` (also 2-D), `T[]` (parameters and `.copy()` locals), `List<T>` (locals; `List<int>` also as a helper parameter), `Stack`/`Queue`/`Set`/`Map` (locals). User generics: `fn<T>` helpers and one generic struct (locals). Safe references `&S` and `&?S` to structs (locals, parameters, struct fields, List elements; see References). Raw pointers, references to non-structs, error payloads and state machines are out of subset. | scope |
+| Generated types: `int`, `bool`, `string`, `double`, `int32`, `char`, enums (locals, struct fields, array elements; `int`, `string` and structs also as List elements), structs, sized arrays `T[N]` (also 2-D), `T[]` (parameters and `.copy()` locals), `List<T>` (locals; `List<int>` also as a helper parameter), `Stack`/`Queue`/`Set`/`Map` (locals). User generics: `fn<T>` helpers and one generic struct (locals). Function types `fn(int, ...): int` (`immut` locals holding a lambda or a helper's name). Safe references `&S` and `&?S` to structs (locals, parameters, struct fields, List elements; see References). Raw pointers, references to non-structs, error payloads and state machines are out of subset. | scope |
 | Every local is initialized at declaration, except `mut a: T[N];`, which the generator always follows at once with one element write (see Aggregates, definite assignment). | doc `FREEZE.md` F-INIT-1 |
 | Declaration needs an explicit `: Type`; `mut`/`immut` forms are used. `immut` is only generated for a scalar with a non-literal-only initializer (see constant folding). Aggregates are always `mut`. | doc variables_and_types.md |
 
@@ -123,6 +123,16 @@ sweep loop calls one for every `k`, so each variant is built, carried out
 | `fn<T> gN(c: int, a: T, b: T): T`: `T` is inferred from `a` and `b` at each call, and every distinct `T` is its own instantiation (F-GEN-1). The body is ordinary generated code over `c` and its own locals; `T` has no operations (F-GEN-3), so the only `T` expressions are `a` and `b`, returned. Arguments pass by value. Called at `int`, `bool`, `string`, `double` and enum types. | doc `generics_and_operators.md`, `FREEZE.md` 6.1; probe (g1.tr) |
 | `struct Gb0<T> { v: T, n: int }` with `fn<T> Gb0.put(x: T): void { self.v = x; self.n = self.n + 1; }` and `fn<T> Gb0.get(): T { return self.v; }`. `Gb0<X>` is a struct value like any other: copied by assignment, fields read and written, `Gb0::default()` where a declaration or assignment gives the type. Only as a local. `put`'s `self.n + 1` overflowing traps at the line of `self.n = self.n + 1;` in the template, not at the call. | doc `structs_and_enums.md` ("Generic structs"); probe (g1.tr) |
 | A generic call's result has the type of its own instantiation. | turflang 813fb53 (before it, with `g<double>` and `g<int32>` both instantiated, a call on int32 arguments was typed double and a following `to int` was an internal compiler error) |
+
+## Lambdas and function values
+
+| Rule | Source |
+|---|---|
+| `fn(q1: int, ...): int { return e; }` in an expression is a lambda. The generator writes one only as the initializer of `immut fvN: fn(int, ...): int`, on one line, with a body that is one `return` of an `int` expression over its own parameters, literals and helper calls. A trap in it reports that line. | doc `functions_and_modules.md` ("Lambdas"); `FREEZE.md` 6.31, F-FN-1; probe (seed 543 traps inside a lambda at -O0 and -O2) |
+| A lambda cannot read a local of the function around it (E040), so its body is generated in a scope of its own parameters only. Its parameter names (`qN`) are new in the function, never a shadow. It may call helpers: after parsing it is a top-level function, and the "earlier helpers only" rule keeps calls acyclic. | doc `functions_and_modules.md`; turflang 35954032 |
+| A helper with only `int` parameters and an `int` result (not generic, not `!int`, not recursive) is a value of type `fn(int, ...): int` when named without a call. | `FREEZE.md` F-FN-2 |
+| `fvN(args)` calls the value: the arguments are evaluated left to right, then the callee runs like a call by name. A lambda written inside a `fn<T>` helper is generated the same way (it gets the type parameter, unused). | probe; `FREEZE.md` F-FN-1 |
+| Lambdas are drawn from a random stream of their own (`seed ^ 0xF17`), so a program that has none renders exactly as it did before they existed. | design |
 
 ## References (`&S`, `&?S`, `heap()`)
 

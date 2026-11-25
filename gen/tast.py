@@ -140,6 +140,26 @@ class RefT:
         return ty_str(self)
 
 
+class FnT:
+    """`fn(int, ...): int`, the type of a function value (turflang 2.4.0,
+    #367): n int parameters and an int result. `cost` is the generator's
+    step estimate for one call of the value a local of this type holds; it
+    takes no part in equality."""
+
+    def __init__(self, n, cost=0):
+        self.n = n
+        self.cost = cost
+
+    def __eq__(self, o):
+        return isinstance(o, FnT) and o.n == self.n
+
+    def __hash__(self):
+        return hash(("FnT", self.n))
+
+    def __repr__(self):
+        return ty_str(self)
+
+
 class EnumT:
     def __init__(self, name, variants):
         self.name, self.variants = name, variants
@@ -182,6 +202,8 @@ def ty_str(t):
         return inner + "[]" if cut < 0 else inner[:cut] + "[]" + inner[cut:]
     if isinstance(t, ListT):
         return "List<%s>" % ty_str(t.elem)
+    if isinstance(t, FnT):
+        return "fn(%s): int" % ", ".join(["int"] * t.n)
     if isinstance(t, CollT):
         args = ty_str(t.key) if t.val is None else "%s, %s" % (ty_str(t.key), ty_str(t.val))
         return "%s<%s>" % (t.kind, args)
@@ -757,6 +779,35 @@ class Return:
         self.line = 0
 
 
+class Lambda:
+    """`fn(p0: int, ...): int { return e; }` as an expression, on one line.
+    It reads only its own parameters (a local of the function around it is
+    E040), and may call helpers: it is a top-level function after parsing."""
+
+    def __init__(self, params, e):
+        self.params = params          # [(name, "int")]
+        self.body = [Return(e)]       # its Return's .line is set by render()
+        self.name = "lambda"
+        self.ty = FnT(len(params))
+
+
+class FnRef:
+    """A helper's name used as a value of type `fn(int, ...): int`."""
+
+    def __init__(self, fn, ty):
+        self.fn = fn
+        self.ty = ty
+
+
+class CallV:
+    """`f(args)` through a local `f` of function type."""
+
+    def __init__(self, f, args):
+        self.f = f        # Var of an FnT
+        self.args = args
+        self.ty = "int"
+
+
 class Func:
     def __init__(self, name, params, body, fallible=False, rec=False):
         self.name = name
@@ -1034,6 +1085,15 @@ class _Renderer:
             return "%s == %s::%s" % (e.err, e.etype, e.variant)
         if isinstance(e, ErrMsg):
             return "%s.message" % e.err
+        if isinstance(e, Lambda):
+            # Rendered inside the statement being emitted next, so its return
+            # is on that line: a trap in the lambda reports it.
+            e.body[0].line = len(self.lines) + 1
+            return "fn(%s): int { return %s; }" % (self.params(e.params), self.expr(e.body[0].e))
+        if isinstance(e, FnRef):
+            return e.fn
+        if isinstance(e, CallV):
+            return "%s(%s)" % (self.expr(e.f, PREC_ATOM), ", ".join(self.expr(a) for a in e.args))
         if isinstance(e, Null):
             return "null"
         if isinstance(e, Heap):
