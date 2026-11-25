@@ -536,7 +536,10 @@ def verdict(seed, workdir, wrap=0.0):
         text = D.ANSI_RE.sub("", so + se)
         if to or rc != 0:
             codes = sorted(set(D.ERROR_CODE_RE.findall(text)))
+            # Two layouts: `error at line L, col C [E001 ...` (TurfLang 2.3)
+            # and `error [E001] array bounds · file:L:C` (2.4).
             e001 = [int(x) for x in re.findall(r"at line (\d+), col \d+ \[E001", text)]
+            e001 += [int(x) for x in re.findall(r"(?m)\berror \[E001\][^\n]*:(\d+):\d+$", text)]
             # E001 (a constant index out of range) is the language's rule; it
             # is wrong only on a line that runs with an in-range index.
             if codes == ["E001"] and not any(True in inrange.get(l, ()) for l in e001):
