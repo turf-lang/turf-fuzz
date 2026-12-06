@@ -69,6 +69,9 @@ LLVM_ERROR_NUMBERS_B = "LLVM ERROR: Invalid GEP into 17 elements at /tmp/y22/a.t
 ICE = "error: Internal compiler error in Codegen at line 40: bad node 7\n"
 
 DIAG = ("\x1b[1m/tmp/x/a.tr\x1b[0m (1 error)\n\n\x1b[91m-- error at line 3, col 5 [E001 syntax error]\x1b[0m\n")
+# The TurfLang 2.4 layout: the sentence first, then `error [E0NN] name · file:line:col`.
+DIAG_24 = ("/tmp/x/a.tr (1 error)\n\n\u25cf I cannot use `a[5]`, because `a` has only 2 elements.\n"
+           "  error [E001] array bounds \u00b7 /tmp/x/a.tr:3:14\n\n  3 \u2502     return a[5];\n")
 
 LLVM_TRACE = """\
 Stack dump:
@@ -87,6 +90,7 @@ class SignatureTests(unittest.TestCase):
     def test_behaved(self):
         self.assertIsNone(S.compute(0, ""))
         self.assertIsNone(S.compute(1, DIAG))
+        self.assertIsNone(S.compute(1, DIAG_24))
 
     def test_sanitizer_frames_only_in_project_no_lines(self):
         sig = S.compute(1, ASAN_UAF)
