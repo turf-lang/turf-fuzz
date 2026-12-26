@@ -20,7 +20,9 @@ stack where the dead frame was, so a dangling read prints garbage instead of
 a lucky 42.
 
 Single shapes that were owner questions, now decided, are in PINNED with
-their verdict and run with the generated cases (named `pinned/...`).
+their verdict and run with the generated cases (named `pinned/...`). They also
+hold the null checks of a ternary (F-PTR-1, E081), which no source, sink or
+wrapper here reaches.
 
     python3 oracles/soundness.py [--jobs 8] [--only SUBSTR] [--keep]
 
@@ -226,10 +228,22 @@ WRAPPERS = {
 NESTED = {"in_while", "in_for", "in_if", "in_else", "in_block", "in_compare", "nested_loops"}
 
 # ---------------------------------------------------- decided single shapes
+# An error whose payload the function `mk` builds from the reference it is given.
+PAYLOAD_BY_CALLEE = (
+    "error E1 { P(r: &N) }\nfn mk(p: &N): !int {\n    return E1::P(p);\n}\n"
+    "fn fail(): !int {\n    mut n: N = N::default();\n    n.val = 42;\n    return try %s;\n}\n"
+    "fn esc(c: int): &N {\n    mut v: int = fail() recover as err run {\n"
+    "        compare (err) {\n            matches E1::P(r):\n                return r;\n"
+    "            done\n            otherwise:\n                return heap(N::default());\n"
+    "        }\n    };\n    return heap(N::default());\n}\n")
+TERNARY = ("fn esc(c: int, p: &?N): &N {\n    mut n: N = N::default();\n"
+           "    n.val = (%s);\n    return heap(n);\n}\n")
+
 # (name, what it is, escaping function + main body, verdict). Each was an
 # open owner question, decided 2026-10-12 (findings/unsound/escape-boundary/
-# report.md) and checked on every run: "reject" must be E086, "accept" must
-# compile and print 42 under every configuration, like a generated case.
+# report.md), the last ones in turf-lang/turf-lang#415, and checked on every run:
+# "reject" must be E086, "reject E081" that code, "accept" must compile and
+# print 42 under every configuration, like a generated case.
 PINNED = [
     ("may_merge_cond", "one path Stack, the other Heap: E086 on any path",
      "fn esc(c: int): &N {\n    mut n: N = N::default();\n    n.val = 42;\n"
@@ -260,6 +274,34 @@ PINNED = [
      "fn esc(c: int): &N {\n    mut n: N = N::default();\n    n.val = 42;\n"
      "    mut p: &N = heap(n);\n    defer p = &n;\n    return p;\n}\n", "mut r: &N = esc(1);",
      "accept", ""),
+    ("payload_by_callee", "a callee puts the reference in an error payload, passed up by `try`",
+     PAYLOAD_BY_CALLEE % "mk(&n)", "mut r: &N = esc(1);", "reject", "error payload"),
+    ("payload_by_callee_heap", "the same payload with a heap reference",
+     PAYLOAD_BY_CALLEE % "mk(heap(n))", "mut r: &N = esc(1);", "accept", ""),
+    ("payload_passed_on", "a callee whose handler returns the error again",
+     "fn again(p: &N): !int {\n    mut v: int = mk(p) recover as err run {\n"
+     "        return err;\n    };\n    return v;\n}\n" + PAYLOAD_BY_CALLEE % "again(&n)",
+     "mut r: &N = esc(1);", "reject", "error payload"),
+    ("payload_handled_in_callee", "a callee that reads the payload and handles the error",
+     "error E1 { P(r: &N) }\nfn mk(p: &N): !int {\n    return E1::P(p);\n}\n"
+     "fn handled(p: &N): int {\n    mut v: int = mk(p) recover as err run {\n"
+     "        compare (err) {\n            matches E1::P(q):\n                return q.val;\n"
+     "            done\n            otherwise:\n                return 0;\n        }\n"
+     "    };\n    return v;\n}\nfn esc(c: int): &N {\n    mut n: N = N::default();\n"
+     "    n.val = 42;\n    mut h: N = N::default();\n    h.val = handled(&n);\n"
+     "    return heap(h);\n}\n", "mut r: &N = esc(1);", "accept", ""),
+    ("ternary_unchecked", "a ternary reads through a nullable reference its condition does not test",
+     TERNARY % "c > 0 give p.val otherwise 0", "mut r: &N = esc(1, null);", "reject E081",
+     "null"),
+    ("ternary_other_side", "the value a ternary takes when its null check fails",
+     TERNARY % "p != null give 0 otherwise p.val", "mut r: &N = esc(1, null);", "reject E081",
+     "null"),
+    ("ternary_checked", "the condition tests it, with `&&`",
+     TERNARY % "c > 0 && p != null give p.val otherwise 42", "mut r: &N = esc(1, null);",
+     "accept", ""),
+    ("ternary_checked_nested", "the condition of an outer ternary tests it, with `!`",
+     TERNARY % "!(p != null) give 42 otherwise (c > 0 give p.val otherwise 0)",
+     "mut r: &N = esc(1, null);", "accept", ""),
 ]
 
 
@@ -343,7 +385,8 @@ def check(name, text, expected, msg, keep_dir):
     out = so + se
     if to or (rc is not None and (rc >= 128 or rc < 0)) or D.COMPILER_CRASH_RE.search(out):
         return name, "crash", out[-300:], wd
-    if expected == "reject":
+    if expected.startswith("reject"):
+        want = expected[len("reject "):] or "E086"
         if rc == 0:
             r = run_bin(wd, "b0")
             got = (r[1] + r[2]).strip().replace("\n", " ")[:60]
@@ -352,7 +395,7 @@ def check(name, text, expected, msg, keep_dir):
         # TurfLang 2.3 rewords E086 ("I cannot let a reference ... be
         # returned"); 2.2 said "can't be returned". The sink's own words are
         # the same in both.
-        if code != "E086" or (msg not in plain and msg.replace("can't ", "", 1) not in plain):
+        if code != want or (msg not in plain and msg.replace("can't ", "", 1) not in plain):
             return name, "wrong-reason", "%s %s" % (code, plain.strip().splitlines()[2:4]), wd
         shutil.rmtree(wd, ignore_errors=True)
         return name, "ok", "", None
@@ -397,7 +440,7 @@ def main():
     print("compiler: %s  asan runtime: %s" % (
         D.TURFC, D.TURFC_ASAN if D.asan_available() else "not built"))
     print("%d cases (%d reject, %d accept)" % (
-        len(cases), sum(c[2] == "reject" for c in cases), sum(c[2] == "accept" for c in cases)))
+        len(cases), sum(c[2] != "accept" for c in cases), sum(c[2] == "accept" for c in cases)))
     bad = []
     with ThreadPoolExecutor(jobs) as ex:
         for name, verdict, detail, wd in ex.map(lambda c: check(*c, work), cases):
